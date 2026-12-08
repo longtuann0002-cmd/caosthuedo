@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // --- Tiệm Ảnh Nhà Caos ---
+    function caosUserDoc() {
+      return get(/databases/$(database)/documents/caos_users/$(request.auth.uid));
+    }
+
+    function isActiveCaosMember() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/caos_users/$(request.auth.uid))
+        && caosUserDoc().data.active != false;
+    }
+
+    function isCaosAdmin() {
+      return isActiveCaosMember() && caosUserDoc().data.role == 'admin';
+    }
+
+    match /caos_users/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isCaosAdmin());
+      allow create, delete: if isCaosAdmin();
+      allow update: if isCaosAdmin() || (
+        isActiveCaosMember()
+        && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.active == resource.data.active
+      );
+    }
+
+    match /caos_cloud_data/{docId} {
+      allow read, write: if isActiveCaosMember();
+    }
+
+    match /caos_cloud_alerts/{docId} {
+      allow read, write: if isActiveCaosMember();
+    }
+
+    // --- App Quản Lý Cho Thuê Quần Áo ---
+    function thuedoUserDoc() {
+      return get(/databases/$(database)/documents/thuedo_users/$(request.auth.uid));
+    }
+
+    function isActiveThuedoMember() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/thuedo_users/$(request.auth.uid))
+        && thuedoUserDoc().data.active != false;
+    }
+
+    function isThuedoAdmin() {
+      return isActiveThuedoMember() && thuedoUserDoc().data.role == 'admin';
+    }
+
+    match /thuedo_users/{uid} {
+      allow read: if isSignedIn() && (request.auth.uid == uid || isThuedoAdmin());
+      allow create, delete: if isThuedoAdmin();
+      allow update: if isThuedoAdmin() || (
+        isActiveThuedoMember()
+        && request.auth.uid == uid
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.active == resource.data.active
+      );
+    }
+
+    match /thuedo_cloud_data/{docId} {
+      allow read, write: if isActiveThuedoMember();
+    }
+
+    match /thuedo_cloud_alerts/{docId} {
+      allow read, write: if isActiveThuedoMember();
+    }
+
+    // Chặn toàn bộ các collection khác
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
