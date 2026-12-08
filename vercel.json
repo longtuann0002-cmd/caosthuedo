@@ -2,10 +2,6 @@
   "cleanUrls": true,
   "rewrites": [
     {
-      "source": "/__/auth/(.*)",
-      "destination": "https://tiem-anh-nha-caos-d827f.firebaseapp.com/__/auth/$1"
-    },
-    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },

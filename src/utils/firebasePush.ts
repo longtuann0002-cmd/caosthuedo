@@ -73,18 +73,6 @@ export function getFirebaseConfig(): FirebaseConfig {
     };
   }
 
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    window.location.hostname !== 'localhost' &&
-    window.location.hostname !== '127.0.0.1'
-  ) {
-    return {
-      ...DEFAULT_FIREBASE_CONFIG,
-      authDomain: window.location.host
-    };
-  }
-
   return DEFAULT_FIREBASE_CONFIG;
 }
 
