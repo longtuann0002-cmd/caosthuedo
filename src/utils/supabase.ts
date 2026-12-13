@@ -40,6 +40,10 @@ let activeClient: SupabaseClient | null = null;
 let activeUrl = '';
 let activeKey = '';
 
+// Track last seen updated_at & last synced JSON per key to avoid redundant Egress
+const lastSeenUpdatedAt = new Map<string, string>();
+const lastSyncedSerialized = new Map<string, string>();
+
 export function getSupabase(): SupabaseClient | null {
   const creds = getSupabaseCredentials();
   if (!creds.isConfigured) {
@@ -125,13 +129,19 @@ export async function syncToSupabase(key: string, data: any): Promise<boolean> {
   const client = getSupabase();
   if (!client) return false;
   try {
+    const serialized = JSON.stringify(data);
+    if (lastSyncedSerialized.get(key) === serialized) {
+      return true;
+    }
+
+    const updatedAt = new Date().toISOString();
     const { error } = await client
       .from('camlease_store')
       .upsert(
         { 
           key, 
-          value: JSON.stringify(data), 
-          updated_at: new Date().toISOString() 
+          value: serialized, 
+          updated_at: updatedAt 
         }, 
         { onConflict: 'key' }
       );
@@ -145,6 +155,8 @@ export async function syncToSupabase(key: string, data: any): Promise<boolean> {
       }
       return false;
     }
+    lastSyncedSerialized.set(key, serialized);
+    lastSeenUpdatedAt.set(key, updatedAt);
     return true;
   } catch (err: any) {
     console.error(`[Supabase] Exception syncing "${key}":`, err);
@@ -205,7 +217,7 @@ export async function fetchFromSupabase(key: string): Promise<any | null> {
     // Regular (non-chunked) fetch
     const { data, error } = await client
       .from('camlease_store')
-      .select('value')
+      .select('value, updated_at')
       .eq('key', key)
       .maybeSingle();
     
@@ -215,12 +227,61 @@ export async function fetchFromSupabase(key: string): Promise<any | null> {
     }
     
     if (data && data.value) {
+      if (data.updated_at) lastSeenUpdatedAt.set(key, data.updated_at);
+      lastSyncedSerialized.set(key, data.value);
       return JSON.parse(data.value);
     }
   } catch (err) {
     console.error(`[Supabase] Exception fetching "${key}":`, err);
   }
   return null;
+}
+
+/**
+ * Chỉ tải `value` khi `updated_at` trên Supabase thực sự mới hơn lần cuối đã đọc.
+ * Tránh tải lại toàn bộ JSON mỗi vài giây khi không có thay đổi (tiết kiệm Egress).
+ */
+export async function fetchFromSupabaseIfChanged(
+  key: string
+): Promise<{ changed: boolean; data: any | null }> {
+  const client = getSupabase();
+  if (!client) return { changed: false, data: null };
+  try {
+    const knownUpdatedAt = lastSeenUpdatedAt.get(key);
+    const { data: meta, error: metaErr } = await client
+      .from('camlease_store')
+      .select('updated_at')
+      .eq('key', key)
+      .maybeSingle();
+
+    if (metaErr || !meta) {
+      return { changed: false, data: null };
+    }
+
+    if (knownUpdatedAt && meta.updated_at === knownUpdatedAt) {
+      return { changed: false, data: null };
+    }
+
+    const parsed = await fetchFromSupabase(key);
+    return { changed: parsed !== null, data: parsed };
+  } catch (err) {
+    console.warn(`[Supabase] fetchFromSupabaseIfChanged failed for "${key}":`, err);
+    return { changed: false, data: null };
+  }
+}
+
+export async function deleteKeyFromSupabase(key: string): Promise<boolean> {
+  const client = getSupabase();
+  if (!client) return false;
+  try {
+    const { error } = await client.from('camlease_store').delete().eq('key', key);
+    if (error) return false;
+    lastSeenUpdatedAt.delete(key);
+    lastSyncedSerialized.delete(key);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 /**

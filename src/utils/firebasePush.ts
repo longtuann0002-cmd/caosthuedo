@@ -11,7 +11,7 @@ import {
   doc, 
   setDoc 
 } from 'firebase/firestore';
-import { syncToSupabase, fetchFromSupabase, isSupabaseConfigured } from './supabase';
+import { syncToSupabase, fetchFromSupabase, fetchFromSupabaseIfChanged, isSupabaseConfigured } from './supabase';
 import { isIOS, isStandalone, isNotificationSupported } from './pushNotification';
 
 export interface FirebaseConfig {
@@ -362,13 +362,16 @@ export function listenToCrossDeviceAlerts(
   };
   window.addEventListener('storage', storageListener);
 
-  // 4. Listen via Supabase Cloud (đảm bảo 100% đồng bộ giữa PC và điện thoại)
+  // 4. Listen via Supabase Cloud (chỉ kiểm tra khi tab đang mở và chỉ tải nếu updated_at thay đổi)
   let supabaseInterval: any = null;
   let lastProcessedSupabaseTime = Date.now() - 3000;
 
   supabaseInterval = setInterval(async () => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
     try {
-      const latestEvent = await fetchFromSupabase('thuedo_latest_push_event');
+      const check = await fetchFromSupabaseIfChanged('thuedo_latest_push_event');
+      if (!check.changed || !check.data) return;
+      const latestEvent = check.data;
       if (
         latestEvent &&
         latestEvent.timestamp &&
@@ -384,7 +387,7 @@ export function listenToCrossDeviceAlerts(
         });
       }
     } catch (e) {}
-  }, 2000);
+  }, 15000);
 
   return () => {
     if (unsubscribeFirestore) unsubscribeFirestore();

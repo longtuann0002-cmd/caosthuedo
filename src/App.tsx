@@ -15,6 +15,8 @@ import {
   syncToSupabase, 
   syncToSupabaseChunked,
   fetchFromSupabase,
+  fetchFromSupabaseIfChanged,
+  deleteKeyFromSupabase,
   getSupabaseCredentials,
   saveCustomSupabaseCredentials,
   testSupabaseConnection,
@@ -575,10 +577,13 @@ export default function App() {
       }).catch(() => {});
     });
 
-    // Tầng 2 (Bảo hiểm kép): Định kỳ quét hợp đồng mới từ Supabase mỗi 4 giây
+    // Tầng 2 (Bảo hiểm kép): Chỉ kiểm tra updated_at của contracts mỗi 15 giây khi tab đang mở (tiết kiệm Egress)
     const contractsCheckInterval = setInterval(async () => {
+      if (document.visibilityState !== 'visible') return;
       try {
-        const cloud = await fetchFromSupabase('contracts');
+        const check = await fetchFromSupabaseIfChanged('contracts');
+        if (!check.changed || !Array.isArray(check.data) || check.data.length === 0) return;
+        const cloud = check.data;
         if (Array.isArray(cloud) && cloud.length > 0) {
           setContracts(prev => {
             if (!prev || prev.length === 0) return prev;
@@ -612,7 +617,7 @@ export default function App() {
           });
         }
       } catch (e) {}
-    }, 4000);
+    }, 15000);
 
     return () => {
       unsubscribe();
@@ -1115,13 +1120,10 @@ export default function App() {
   useEffect(() => {
     if (!loaded) return;
     saveStoredData('camlease_snapshots', snapshots);
-    if (isSupabaseConfigured) {
-      syncToSupabase('camlease_snapshots', snapshots);
-    }
   }, [loaded, snapshots]);
 
-  // 🛡️ TỰ ĐỘNG SAO LƯU HÀNG NGÀY (DAILY AUTO-SNAPSHOT CHO APP QUẦN ÁO):
-  // Mỗi ngày khi mở app, tự động chụp 1 bản lưu trữ an toàn (giữ 7 ngày gần nhất, tự động xoay vòng)
+  // 🛡️ TỰ ĐỘNG SAO LƯU HÀNG NGÀY (DAILY AUTO-SNAPSHOT CHO APP QUẦN ÁO - CHỈ LƯU LOCAL ĐỂ TIẾT KIỆM EGRESS):
+  // Mỗi ngày khi mở app, tự động chụp 1 bản lưu trữ cục bộ (giữ 3 ngày gần nhất, không kèm ảnh Base64 nặng)
   useEffect(() => {
     if (!loaded) return;
     if ((contracts || []).length === 0 && (cameras || []).length === 0) return;
@@ -1155,26 +1157,22 @@ export default function App() {
               logoSubtitleFontSize,
               logoIconType,
               logoIconColor,
-              logoBase64,
               accountSectionTitle
             }
           };
 
           setSnapshots(prev => {
             const manualSnaps = prev.filter(s => !s.isAuto);
-            const autoSnaps = [autoSnap, ...prev.filter(s => s.isAuto)].slice(0, 7);
+            const autoSnaps = [autoSnap, ...prev.filter(s => s.isAuto)].slice(0, 3);
             const updated = [...autoSnaps, ...manualSnaps].sort(
               (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
             );
             saveStoredData('camlease_snapshots', updated);
-            if (isSupabaseConfigured) {
-              syncToSupabase('camlease_snapshots', updated);
-            }
             return updated;
           });
 
           localStorage.setItem('camlease_last_auto_backup_date', todayStr);
-          console.log(`[Auto-Backup Trang Phục] ✅ Đã tự động tạo điểm khôi phục ngày ${todayStr}`);
+          console.log(`[Auto-Backup Trang Phục] ✅ Đã tự động tạo điểm khôi phục cục bộ ngày ${todayStr}`);
         }
       }
     }, 2500);
@@ -1267,18 +1265,13 @@ export default function App() {
           setExpenses(loadStoredData('expenses', INITIAL_EXPENSES));
         }
 
-        // Fetch Snapshots from Supabase cloud
-        const cloudSnapshots = await fetchFromSupabase('camlease_snapshots');
-        if (cloudSnapshots && Array.isArray(cloudSnapshots) && cloudSnapshots.length > 0) {
-          setSnapshots(prev => {
-            const map = new Map<string, any>();
-            (cloudSnapshots || []).forEach((s: any) => { if (s && s.id) map.set(s.id, s); });
-            (prev || []).forEach((s: any) => { if (s && s.id) map.set(s.id, s); });
-            const merged = Array.from(map.values()).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-            saveStoredData('camlease_snapshots', merged);
-            return merged;
-          });
-        }
+        // Dọn sạch bản snapshot cũ nặng dung lượng trên Supabase (chỉ chạy 1 lần)
+        try {
+          if (isSupabaseConfigured && !localStorage.getItem('camlease_snapshots_sb_purged_v1')) {
+            await deleteKeyFromSupabase('camlease_snapshots');
+            localStorage.setItem('camlease_snapshots_sb_purged_v1', '1');
+          }
+        } catch (_) {}
 
         // Fetch bank config and custom payment QR from Supabase cloud
         const cloudBankConfig = await fetchFromSupabase('rental_bank_config');
@@ -1359,14 +1352,20 @@ export default function App() {
       }
     }
 
-    // Refresh from Supabase when switching back to tab
+    // Refresh from Supabase when switching back to tab (có cooldown 20s & chỉ tải khi updated_at đổi)
+    let lastVisibilitySyncAt = 0;
     const handleVisibilityChange = async () => {
       if (document.visibilityState === 'visible' && isSupabaseConfigured) {
+        const now = Date.now();
+        if (now - lastVisibilitySyncAt < 20000) return;
+        lastVisibilitySyncAt = now;
+
         try {
-          const [cloudBrand, cloudUsers] = await Promise.all([
-            fetchFromSupabase('brand_settings'),
-            fetchFromSupabase('registeredUsers')
+          const [brandCheck, contractsCheck] = await Promise.all([
+            fetchFromSupabaseIfChanged('brand_settings'),
+            fetchFromSupabaseIfChanged('contracts')
           ]);
+          const cloudBrand = brandCheck.changed ? brandCheck.data : null;
           if (cloudBrand) {
             if (cloudBrand.logoText !== undefined) setLogoText(cloudBrand.logoText);
             if (cloudBrand.logoFontSize !== undefined) setLogoFontSize(cloudBrand.logoFontSize);
@@ -1378,13 +1377,11 @@ export default function App() {
             if (cloudBrand.logoBase64 !== undefined) setLogoBase64(cloudBrand.logoBase64);
             if (cloudBrand.accountSectionTitle !== undefined) setAccountSectionTitle(cloudBrand.accountSectionTitle);
           }
-          if (cloudUsers && Array.isArray(cloudUsers) && cloudUsers.length > 0) {
-            setRegisteredUsers(cloudUsers);
-            setCurrentUser(prev => {
-              if (!prev) return null;
-              const matched = cloudUsers.find((u: any) => u.id === prev.id || u.username.toLowerCase() === prev.username.toLowerCase());
-              return matched || prev;
-            });
+          if (contractsCheck.changed && Array.isArray(contractsCheck.data) && contractsCheck.data.length > 0) {
+            const raw = contractsCheck.data.map((c: any) => ({ ...c, note: cleanSystemNote(c.note) }));
+            const { deduplicated } = deduplicateContracts(raw);
+            setContracts(deduplicated);
+            saveStoredData('contracts', deduplicated);
           }
         } catch (err) {
           console.warn('Visibility live sync error:', err);
